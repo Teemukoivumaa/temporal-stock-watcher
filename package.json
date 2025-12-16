@@ -1,0 +1,40 @@
+{
+  "name": "temporal-stock-watcher-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "yarn workspaces foreach -R --topological run build",
+    "build:watch": "yarn workspaces foreach -R --topological run build.watch",
+    "dev": "yarn workspace temporal-stock-watcher-website dev",
+    "dev:website": "yarn workspace temporal-stock-watcher-website dev",
+    "build:website": "yarn workspace temporal-stock-watcher-website build",
+    "start:website": "yarn workspace temporal-stock-watcher-website start",
+    "build:worker": "yarn workspace temporal-worker build",
+    "start:worker": "yarn workspace temporal-worker start",
+    "start:server": "temporal server start-dev --db-filename temporal.db --ui-port 8080",
+    "lint": "yarn workspaces foreach -R -pv run lint",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "nodemonConfig": {
+    "execMap": {
+      "ts": "ts-node"
+    },
+    "ext": "ts",
+    "watch": [
+      "src"
+    ]
+  },
+  "devDependencies": {
+    "eslint": "^8.57.0",
+    "prettier": "^3.7.4",
+    "typescript": "^5.9.3"
+  },
+  "packageManager": "yarn@4.12.0",
+  "engines": {
+    "node": "22 || 24"
+  }
+}
