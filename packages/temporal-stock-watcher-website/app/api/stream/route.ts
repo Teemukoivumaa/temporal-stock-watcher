@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getClient } from "temporal-worker";
-import { getStatusQuery } from "temporal-worker";
+import { prisma } from "../../lib/prisma";
 
 export const dynamic = "force-dynamic";
 
@@ -9,70 +8,68 @@ export async function GET(req: NextRequest) {
 
   const stream = new ReadableStream({
     async start(controller) {
-      const client = await getClient();
       const encoder = new TextEncoder();
 
       const sendUpdate = async () => {
         try {
-          const workflows: any[] = [];
-          let query = 'ExecutionStatus="Running"';
-
+          // Map UI filter to DB status
+          let where: any = {};
           if (statusFilter !== "All") {
-            query = `ExecutionStatus="${statusFilter}"`;
+             // If UI asks for "Running", we give ACTIVE and maybe TRIGGERED?
+             // Old UI likely only showed RUNNING workflows as active.
+             // Let's return ACTIVE.
+             if (statusFilter === "Running") {
+                 where = { status: "ACTIVE" };
+             } else {
+                 // Try to match other statuses if UI supports them
+                 where = { status: statusFilter.toUpperCase() };
+             }
           }
 
-          // Note: Listing efficiently in a tight loop isn't production-ideal for thousands of workflows,
-          // but for this demo it works to simulate push updates.
-          for await (const wf of client.workflow.list({ query })) {
-            if (workflows.length >= 20) break;
+          const watches = await prisma.stockWatch.findMany({
+              where,
+              orderBy: { createdAt: 'desc' },
+              take: 50 // Limit 
+          });
 
-            let currentPrice = null;
-            let targetPrice = null;
-            let marketState = null;
-            let peakPrice = null;
-            let stopLoss = null;
-            let trailingStopPercent = null;
+          // Map to format expected by UI
+          const workflows = watches.map(w => {
+              // Serialize status to what UI expects (likely Temporal status names)
+              // RUNNING, COMPLETED, FAIL??
+              // We'll map ACTIVE -> RUNNING
+              // STOPPED -> TERMINATED? or CANCELED?
+              // COMPLETED -> COMPLETED
+              // TRIGGERED -> RUNNING (technically still active/pending approval)
+              
+              let status = "RUNNING";
+              if (w.status === "ACTIVE") status = "RUNNING";
+              else if (w.status === "TRIGGERED") status = "RUNNING"; 
+              else if (w.status === "COMPLETED") status = "COMPLETED";
+              else if (w.status === "STOPPED") status = "TERMINATED";
+              else status = w.status;
 
-            if (wf.status.name === "RUNNING") {
-              try {
-                const handle = client.workflow.getHandle(wf.workflowId);
-                const status = await handle.query(getStatusQuery);
-                currentPrice = status.currentPrice;
-                targetPrice = status.targetPrice;
-                marketState = status.marketState;
-                peakPrice = status.peakPrice;
-                stopLoss = status.stopLoss;
-                trailingStopPercent = status.trailingStopPercent;
-              } catch (e) {
-                // ignore
-              }
-            }
-
-            workflows.push({
-              workflowId: wf.workflowId,
-              status: wf.status.name,
-              type: wf.type,
-              startTime: wf.startTime,
-              currentPrice,
-              targetPrice,
-              marketState,
-              peakPrice,
-              stopLoss,
-              trailingStopPercent,
-            });
-          }
+              return {
+                  workflowId: w.id,
+                  status: status, 
+                  type: "stockWatcherWorkflow", 
+                  startTime: w.createdAt,
+                  currentPrice: w.currentPrice,
+                  targetPrice: w.targetPrice,
+                  marketState: "REGULAR", 
+                  peakPrice: w.peakPrice,
+                  stopLoss: w.stopLoss,
+                  trailingStopPercent: w.trailingStopPercent
+              };
+          });
 
           if (req.signal.aborted) return;
 
           const data = JSON.stringify(workflows);
           controller.enqueue(encoder.encode(`data: ${data}\n\n`));
         } catch (error) {
-          // If the stream is closed, ignore error
           if (req.signal.aborted) return;
           console.error("SSE Error:", error);
-          try {
-            controller.error(error);
-          } catch (e) {}
+          // Don't close controller on transient error, just log
         }
       };
 
@@ -82,7 +79,6 @@ export async function GET(req: NextRequest) {
       // Poll loop
       const interval = setInterval(sendUpdate, 2000);
 
-      // Clean up on close (note: this API is experimental in some Next.js versions but standard in App Router)
       req.signal.addEventListener("abort", () => {
         clearInterval(interval);
         controller.close();

@@ -15,6 +15,7 @@
     "build:worker": "yarn workspace temporal-worker build",
     "start:worker": "yarn workspace temporal-worker start",
     "start:server": "temporal server start-dev --db-filename temporal.db --ui-port 8080",
+    "prisma:migrate": "sh ./scripts/prisma-migrate.sh",
     "lint": "yarn workspaces foreach -R -pv run lint",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

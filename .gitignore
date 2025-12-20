@@ -46,4 +46,4 @@ next-env.d.ts
 temporal.db
 
 # Compiled output
-/lib
+packages/temporal-worker/lib

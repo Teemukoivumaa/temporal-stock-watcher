@@ -1,6 +1,8 @@
 import YahooFinance from "yahoo-finance2";
-
 import TelegramBot from "node-telegram-bot-api";
+import { PrismaClient, WatchStatus } from "@prisma/client";
+
+const prisma = new PrismaClient();
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const chatId = process.env.TELEGRAM_CHAT_ID;
@@ -60,4 +62,35 @@ export async function executeTrade(
     orderId,
     totalCost,
   };
+}
+
+export async function getActiveWatches() {
+  return await prisma.stockWatch.findMany({
+    where: { status: WatchStatus.ACTIVE },
+  });
+}
+
+export async function updateStockStatus(
+  id: string,
+  currentPrice: number,
+  status: WatchStatus,
+  peakPrice?: number
+) {
+  // Update Watch AND Create History
+  return await prisma.$transaction([
+      prisma.stockWatch.update({
+        where: { id },
+        data: {
+          currentPrice,
+          status,
+          peakPrice,
+        },
+      }),
+      prisma.stockPriceHistory.create({
+          data: {
+              watchId: id,
+              price: currentPrice
+          }
+      })
+  ]);
 }

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getClient } from "temporal-worker";
-import { taskQueueName } from "temporal-worker";
+import { getClient, taskQueueName } from "temporal-worker";
+import { prisma } from "../../lib/prisma";
 
 export async function POST(req: NextRequest) {
   try {
@@ -25,25 +25,53 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const client = await getClient();
-    const handle = await client.workflow.start("stockWatcherWorkflow", {
-      taskQueue: taskQueueName,
-      args: [
+    // 1. Create in DB
+    const watch = await prisma.stockWatch.create({
+      data: {
         symbol,
-        Number(targetPrice),
-        false,
-        stopLoss ? Number(stopLoss) : undefined,
-        trailingStopPercent ? Number(trailingStopPercent) : undefined,
-        tradeQuantity ? Number(tradeQuantity) : undefined,
-      ],
-      workflowId: `stock-watcher-${symbol}-${Date.now()}`,
+        targetPrice: Number(targetPrice),
+        status: "ACTIVE",
+        stopLoss: stopLoss ? Number(stopLoss) : null,
+        trailingStopPercent: trailingStopPercent ? Number(trailingStopPercent) : null,
+        tradeQuantity: tradeQuantity ? Number(tradeQuantity) : null,
+      },
     });
 
-    return NextResponse.json({ workflowId: handle.workflowId });
+    // 2. Ensure Schedule Exists (Idempotent)
+    try {
+      const client = await getClient();
+      const scheduleId = 'poll-active-watches-schedule';
+      
+      try {
+           await client.schedule.getHandle(scheduleId).describe();
+           // Exists
+      } catch (e) {
+           await client.schedule.create({
+              scheduleId,
+              spec: {
+                  intervals: [{ every: '1m' }],
+              },
+              action: {
+                  type: 'startWorkflow',
+                  workflowType: 'pollActiveWatchesWorkflow',
+                  args: [],
+                  taskQueue: taskQueueName,
+              },
+           });
+           console.log("Master Schedule created.");
+      }
+    } catch (schedError) {
+        console.error("Failed to ensure schedule exists:", schedError);
+        // Don't fail the request, just log. 
+        // User might need to run setup script if this fails consistently.
+    }
+
+    // Return the DB ID as workflowId for frontend compatibility
+    return NextResponse.json({ workflowId: watch.id });
   } catch (error) {
     console.error(error);
     return NextResponse.json(
-      { error: "Failed to start workflow" },
+      { error: "Failed to create watch" },
       { status: 500 },
     );
   }

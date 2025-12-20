@@ -9,9 +9,34 @@ import {
 } from "@temporalio/workflow";
 import type * as activities from "./activities";
 
-const { checkStockPrice, notifyUser, executeTrade } = proxyActivities<
-  typeof activities
->({
+// Define Status Enum compatible with Prisma
+export enum WatchStatus {
+  ACTIVE = "ACTIVE",
+  TRIGGERED = "TRIGGERED",
+  COMPLETED = "COMPLETED",
+  STOPPED = "STOPPED",
+}
+
+// Define Interface compatible with Prisma result
+export interface StockWatch {
+  id: string;
+  symbol: string;
+  status: string; // WatchStatus
+  targetPrice: number;
+  currentPrice: number | null;
+  stopLoss: number | null;
+  trailingStopPercent: number | null;
+  peakPrice: number | null;
+  tradeQuantity: number | null;
+}
+
+const {
+  checkStockPrice,
+  notifyUser,
+  executeTrade,
+  getActiveWatches,
+  updateStockStatus,
+} = proxyActivities<typeof activities>({
   startToCloseTimeout: "10 seconds",
 });
 
@@ -19,195 +44,192 @@ export const setTargetPriceSignal = defineSignal<[number]>("setTargetPrice");
 export const approveTradeSignal = defineSignal("approveTrade");
 export const rejectTradeSignal = defineSignal("rejectTrade");
 
+// Queries exposed for external handles to query running workflows
 export const getPriceQuery = defineQuery<number>("getPrice");
 export const getPendingApprovalQuery =
   defineQuery<boolean>("getPendingApproval");
-export const getStatusQuery = defineQuery<{
+
+export interface WorkflowStatus {
   symbol: string;
-  currentPrice: number;
+  currentPrice: number | null;
   targetPrice: number;
   marketState: string;
-  peakPrice: number;
+  peakPrice: number | null;
   stopLoss: number | null;
   trailingStopPercent: number | null;
   history: { timestamp: number; price: number }[];
   pendingApproval: boolean;
   tradeQuantity: number | null;
-}>("getStatus");
+}
+
+export const getStatusQuery = defineQuery<WorkflowStatus>("getStatus");
 
 export async function notificationWorkflow(message: string): Promise<void> {
   await notifyUser(message);
 }
 
-export async function stockWatcherWorkflow(
-  symbol: string,
-  initialTargetPrice: number,
-  runOnce: boolean = false,
-  stopLoss?: number,
-  trailingStopPercent?: number,
-  tradeQuantity?: number,
-): Promise<string> {
-  let targetPrice = initialTargetPrice;
-  let currentPrice = 0;
-  let peakPrice = 0; // Track highest price for trailing stop
-  let marketState = "REGULAR"; // Default
-  const priceHistory: { timestamp: number; price: number }[] = [];
-  let pendingApproval = false;
-  let approvalDecision: "approved" | "rejected" | null = null;
+export async function tradeApprovalWorkflow(
+  watch: StockWatch,
+  price: number,
+): Promise<void> {
+  const estimatedCost = price * (watch.tradeQuantity || 0);
+  const message = `Approval needed for ${watch.symbol}. Price: $${price.toFixed(2)}, Qty: ${watch.tradeQuantity}. Cost: ~$${estimatedCost.toFixed(2)}`;
 
-  setHandler(setTargetPriceSignal, (newPrice: number) => {
-    console.log(`Updating target price from ${targetPrice} to ${newPrice}`);
-    targetPrice = newPrice;
+  await executeChild(notificationWorkflow, {
+    args: [message],
+    workflowId: `notif-approval-${watch.id}-${Date.now()}`,
   });
 
+  let approved = false;
+  let answered = false;
+
   setHandler(approveTradeSignal, () => {
-    console.log("Trade approved by user");
-    approvalDecision = "approved";
+    approved = true;
+    answered = true;
+    console.log(`Trade approved for ${watch.symbol}`);
   });
 
   setHandler(rejectTradeSignal, () => {
-    console.log("Trade rejected by user");
-    approvalDecision = "rejected";
+    approved = false;
+    answered = true;
+    console.log(`Trade rejected for ${watch.symbol}`);
   });
 
-  setHandler(getPriceQuery, () => {
-    return currentPrice;
-  });
+  // Wait for signal
+  console.log(`Waiting for approval for ${watch.id} (${watch.symbol})`);
+  await condition(() => answered, "5m");
 
-  setHandler(getPendingApprovalQuery, () => {
-    return pendingApproval;
-  });
-
-  setHandler(getStatusQuery, () => {
-    return {
-      symbol,
-      currentPrice,
-      targetPrice,
-      marketState,
-      peakPrice,
-      stopLoss: stopLoss || null,
-      trailingStopPercent: trailingStopPercent || null,
-      history: priceHistory,
-      pendingApproval,
-      tradeQuantity: tradeQuantity || null,
+  if (approved) {
+    console.log(`Executing trade for ${watch.symbol}`);
+    const tradeParams = {
+      symbol: watch.symbol,
+      quantity: watch.tradeQuantity!,
+      price,
     };
-  });
+    await executeTrade(
+      tradeParams.symbol,
+      tradeParams.quantity,
+      tradeParams.price,
+    );
 
-  console.log(
-    `Workflow started for ${symbol} with target price of ${targetPrice}. Run once operation? ${runOnce}`,
-  );
+    // Status COMPLETED
+    await updateStockStatus(
+      watch.id,
+      price,
+      WatchStatus.COMPLETED as any,
+      watch.peakPrice || 0,
+    );
 
-  while (true) {
-    const result = await checkStockPrice(symbol);
-    currentPrice = result.price;
-    marketState = result.state;
+    await executeChild(notificationWorkflow, {
+      args: [`Trade Executed for ${watch.symbol}`],
+      workflowId: `notif-exec-${watch.id}-${Date.now()}`,
+    });
+  } else {
+    console.log(`Trade rejected/timed out for ${watch.symbol}`);
+    // Status STOPPED or keeping TRIGGERED?
+    // Usually if rejected we might want to stop or reset?
+    // Let's stop it for now.
+    await updateStockStatus(
+      watch.id,
+      price,
+      WatchStatus.STOPPED as any,
+      watch.peakPrice || 0,
+    );
 
-    priceHistory.push({ timestamp: Date.now(), price: currentPrice });
-    if (priceHistory.length > 100) {
-      priceHistory.shift();
-    }
+    await executeChild(notificationWorkflow, {
+      args: [`Trade Rejected or Timed out for ${watch.symbol}`],
+      workflowId: `notif-reject-${watch.id}-${Date.now()}`,
+    });
+  }
+}
 
-    // Update Peak Price
-    if (currentPrice > peakPrice) {
-      peakPrice = currentPrice;
-    }
+export async function pollActiveWatchesWorkflow(): Promise<void> {
+  console.log("Polling active watches...");
+  const watches = await getActiveWatches();
+  console.log(`Found ${watches.length} active watches.`);
 
-    // 1. Target Price Reached
-    if (currentPrice >= targetPrice) {
-      // If trade quantity is specified, wait for approval
-      if (tradeQuantity && tradeQuantity > 0) {
-        pendingApproval = true;
-        const estimatedCost = currentPrice * tradeQuantity;
-        const approvalMessage = `Target price reached for ${symbol}! Current: $${currentPrice.toFixed(2)}. Trade pending approval: ${tradeQuantity} shares (~$${estimatedCost.toFixed(2)})`;
-        await executeChild(notificationWorkflow, {
-          args: [approvalMessage],
-          workflowId: `notif-${symbol}-${Date.now()}`,
-        });
+  // Process in parallel
+  // Use map -> Promise.all to fan out.
+  await Promise.all(
+    watches.map(async (watch) => {
+      try {
+        console.log(`Checking ${watch.symbol}...`);
+        const { price, state } = await checkStockPrice(watch.symbol);
 
-        console.log("Waiting for trade approval...");
-        // Wait for approval with 5 minute timeout
-        const approved = await condition(() => approvalDecision !== null, "5m");
-        pendingApproval = false;
+        // Logic from old workflow
+        let newStatus = WatchStatus.ACTIVE;
+        let peakPrice = watch.peakPrice || 0;
 
-        if (!approved || approvalDecision === "rejected") {
-          const rejectMessage = `Trade rejected or timed out for ${symbol}`;
-          await executeChild(notificationWorkflow, {
-            args: [rejectMessage],
-            workflowId: `notif-reject-${symbol}-${Date.now()}`,
-          });
-          return rejectMessage;
+        if (price > peakPrice) {
+          peakPrice = price;
         }
 
-        // Execute the trade
-        console.log("Executing approved trade...");
-        const tradeResult = await executeTrade(
-          symbol,
-          tradeQuantity,
-          currentPrice,
+        let triggered = false;
+        let message = "";
+        let pendingApproval = false;
+
+        // 1. Target Price Reached
+        if (price >= watch.targetPrice) {
+          if (watch.tradeQuantity && watch.tradeQuantity > 0) {
+            // Needs Approval
+            triggered = true;
+            pendingApproval = true;
+            newStatus = WatchStatus.TRIGGERED; // Effectively paused from polling
+          } else {
+            triggered = true;
+            newStatus = WatchStatus.COMPLETED;
+            message = `Target price of $${watch.targetPrice} reached for ${watch.symbol}! Current: $${price.toFixed(2)}`;
+          }
+        }
+        // 2. Stop Loss
+        else if (watch.stopLoss && price <= watch.stopLoss) {
+          triggered = true;
+          newStatus = WatchStatus.STOPPED;
+          message = `Stop Loss triggered for ${watch.symbol} at $${price.toFixed(2)} (Limit: $${watch.stopLoss})`;
+        }
+        // 3. Trailing Stop
+        else if (watch.trailingStopPercent && peakPrice > 0) {
+          const trailLimit = peakPrice * (1 - watch.trailingStopPercent / 100);
+          if (price <= trailLimit) {
+            triggered = true;
+            newStatus = WatchStatus.STOPPED;
+            message = `Trailing Stop triggered for ${watch.symbol} at $${price.toFixed(2)} (Peak: $${peakPrice.toFixed(2)})`;
+          }
+        }
+
+        // Update DB
+        // If triggered, we update status.
+        // If not triggered, we update price and peakPrice.
+
+        if (triggered) {
+          await updateStockStatus(watch.id, price, newStatus as any, peakPrice);
+          if (message) {
+            await executeChild(notificationWorkflow, {
+              args: [message],
+              workflowId: `notif-${watch.symbol}-${Date.now()}`,
+            });
+          }
+
+          if (pendingApproval) {
+            await executeChild(tradeApprovalWorkflow, {
+              args: [watch, price],
+              workflowId: `trade-approval-${watch.id}`,
+            });
+          }
+        } else {
+          await updateStockStatus(
+            watch.id,
+            price,
+            WatchStatus.ACTIVE as any,
+            peakPrice,
+          );
+        }
+      } catch (e) {
+        console.error(
+          `Error processing watch ${watch.id} (${watch.symbol}):`,
+          e,
         );
-        const successMessage = `Trade executed for ${symbol}! Order ID: ${tradeResult.orderId}, Total: $${tradeResult.totalCost.toFixed(2)}`;
-        await executeChild(notificationWorkflow, {
-          args: [successMessage],
-          workflowId: `notif-success-${symbol}-${Date.now()}`,
-        });
-        return successMessage;
-      } else {
-        // No trade quantity, just notify
-        const message = `Target price of $${targetPrice} reached for ${symbol}! Current: $${currentPrice.toFixed(2)}`;
-        await executeChild(notificationWorkflow, {
-          args: [message],
-          workflowId: `notif-${symbol}-${Date.now()}`,
-        });
-        return message;
       }
-    }
-
-    // 2. Stop Loss Triggered
-    if (stopLoss && currentPrice <= stopLoss) {
-      const message = `Stop Loss triggered for ${symbol} at $${currentPrice.toFixed(2)} (Limit: $${stopLoss})`;
-      await executeChild(notificationWorkflow, {
-        args: [message],
-        workflowId: `notif-${symbol}-${Date.now()}`,
-      });
-      return message;
-    }
-
-    // 3. Trailing Stop Triggered
-    if (trailingStopPercent && peakPrice > 0) {
-      const trailLimit = peakPrice * (1 - trailingStopPercent / 100);
-      if (currentPrice <= trailLimit) {
-        const message = `Trailing Stop triggered for ${symbol} at $${currentPrice.toFixed(2)} (Peak: $${peakPrice.toFixed(2)}, Drop: ${trailingStopPercent}%)`;
-        await executeChild(notificationWorkflow, {
-          args: [message],
-          workflowId: `notif-${symbol}-${Date.now()}`,
-        });
-        return message;
-      }
-    }
-
-    if (runOnce) {
-      return `Run once completed for ${symbol}. Current: ${currentPrice}`;
-    }
-
-    // Adaptive polling:
-    // If market closed: sleep 1 hour
-    // If price is far (> 10% away): sleep 1 minute
-    // Else: sleep 10 seconds
-    let sleepDuration = 10000;
-
-    if (
-      marketState === "CLOSED" ||
-      marketState === "POST" ||
-      marketState === "PRE"
-    ) {
-      sleepDuration = 3600000; // 1 hour
-    } else {
-      const diffPercent = Math.abs((targetPrice - currentPrice) / currentPrice);
-      if (diffPercent > 0.1) {
-        sleepDuration = 60000; // 1 minute
-      }
-    }
-
-    await sleep(sleepDuration);
-  }
+    }),
+  );
 }

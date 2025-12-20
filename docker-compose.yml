@@ -54,8 +54,34 @@ services:
       - POSTGRES_USER=temporal
       - POSTGRES_PASSWORD=temporal
       - POSTGRES_DB=temporal
+    healthcheck:
+      test:
+        ["CMD-SHELL", "pg_isready -U temporal -d temporal -h localhost -p 5432"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     volumes:
-      - /var/lib/postgresql/data
+      - postgresql_data:/var/lib/postgresql/data
+
+  # One-shot migration service: runs prisma migrate deploy and prisma generate
+  migrate:
+    image: node:22
+    container_name: prisma-migrate
+    working_dir: /app
+    volumes:
+      - ./:/app
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql://temporal:temporal@postgresql:5432/temporal
+    command: >
+      sh -c "corepack enable && yarn install --frozen-lockfile && \
+      npx prisma migrate deploy --schema=packages/temporal-worker/prisma/schema.prisma && \
+      npx prisma generate --schema=packages/temporal-worker/prisma/schema.prisma && \
+      npx prisma generate --schema=packages/temporal-stock-watcher-website/prisma/schema.prisma"
+    restart: "no"
 
   app:
     build:
@@ -67,8 +93,12 @@ services:
       - temporal-network
     environment:
       - TEMPORAL_ADDRESS=temporal:7233
+      - DATABASE_URL=postgresql://temporal:temporal@postgresql:5432/temporal
     depends_on:
-      - temporal
+      temporal:
+        condition: service_started
+      postgresql:
+        condition: service_healthy
 
   worker:
     build:
@@ -76,13 +106,21 @@ services:
       dockerfile: packages/temporal-worker/Dockerfile.worker
     environment:
       - TEMPORAL_ADDRESS=temporal:7233
+      - DATABASE_URL=postgresql://temporal:temporal@postgresql:5432/temporal
     networks:
       - temporal-network
     depends_on:
-      - temporal
-      - app
+      temporal:
+        condition: service_started
+      app:
+        condition: service_started
+      postgresql:
+        condition: service_healthy
 
 networks:
   temporal-network:
     driver: bridge
     name: temporal-network
+
+volumes:
+  postgresql_data:

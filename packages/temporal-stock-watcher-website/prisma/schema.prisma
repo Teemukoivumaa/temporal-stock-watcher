@@ -1,0 +1,43 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum WatchStatus {
+  ACTIVE
+  TRIGGERED
+  COMPLETED
+  STOPPED
+}
+
+model StockWatch {
+  id                  String      @id @default(uuid())
+  symbol              String
+  status              WatchStatus @default(ACTIVE)
+  targetPrice         Float
+  currentPrice        Float?
+  stopLoss            Float?
+  trailingStopPercent Float?
+  peakPrice           Float?      @default(0)
+  tradeQuantity       Int?
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+  priceHistory        StockPriceHistory[]
+}
+
+model StockPriceHistory {
+  id        String     @id @default(uuid())
+  watchId   String
+  watch     StockWatch @relation(fields: [watchId], references: [id])
+  price     Float
+  timestamp DateTime   @default(now())
+
+  @@index([watchId])
+}

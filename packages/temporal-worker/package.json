@@ -32,6 +32,7 @@
     ]
   },
   "dependencies": {
+    "@prisma/client": "^5.22.0",
     "@temporalio/activity": "^1.13.2",
     "@temporalio/client": "^1.13.2",
     "@temporalio/envconfig": "^1.13.2",
@@ -56,6 +57,7 @@
     "mocha": "8.x",
     "nodemon": "^3.1.7",
     "prettier": "^3.4.2",
+    "prisma": "5.22.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.6.3"
   }
